@@ -27,6 +27,56 @@ class BackendTests(unittest.TestCase):
         expected = normal.variance + (normal.mean + 2).square()
         torch.testing.assert_close(model.mean_of_square(right).reshape(()), expected.reshape(()))
 
+    def test_tabpfn_tail_quantiles_match_integrated_density(self):
+        from TALENT.model.lib.tabpfn_v2.tabpfn.model.bar_distribution import FullSupportBarDistribution
+
+        law = FullSupportBarDistribution(torch.tensor([-2., 0., 2., 4.]))
+        logits = torch.tensor([[.1, .1, .8], [.8, .1, .1]]).log()
+        torch.testing.assert_close(law.cdf(logits, torch.tensor([-2., 4.])),
+                                   torch.tensor([[.05, .6], [.4, .95]]))
+        grid = torch.linspace(4., 28., 2049)
+        area = torch.trapezoid(law.pdf(logits[:1].expand(len(grid), -1), grid), grid)
+        torch.testing.assert_close(area, 1 - law.cdf(logits[0], grid[:1])[0])
+        torch.testing.assert_close(law.icdf(logits, .9)[0], torch.tensor(6.548981))
+        for q in (.001, .05, .15, .5, .85, .95, .999):
+            ys = law.icdf(logits, q)
+            torch.testing.assert_close(law.cdf(logits, ys[:, None]), torch.full((2, 1), q))
+        masked = torch.eye(3).log()
+        torch.testing.assert_close(law.icdf(masked, 0.), torch.tensor([-torch.inf, 0., 2.]))
+        torch.testing.assert_close(law.icdf(masked, 1.), torch.tensor([0., 2., torch.inf]))
+        torch.testing.assert_close(law.icdf(masked, .5), torch.tensor([-2., 1., 4.]))
+
+    def test_tabpfn_moments_with_mixed_precision(self):
+        from TALENT.model.lib.tabpfn_v2.tabpfn.model.bar_distribution import FullSupportBarDistribution
+
+        law = FullSupportBarDistribution(torch.tensor([-2., 0., 2., 4.]))
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            logits = torch.tensor([[-1., 0., 2.], [0., 1., 0.]], dtype=dtype)
+            for fn in (law.mean, law.mean_of_square, law.variance):
+                with self.subTest(dtype=dtype, fn=fn.__name__):
+                    torch.testing.assert_close(fn(logits).double(), fn(logits.double()), atol=1e-5, rtol=1e-5)
+
+    def test_tabpfn_pdf_does_not_update_bucket_losses(self):
+        from TALENT.model.lib.tabpfn_v2.tabpfn.model.bar_distribution import FullSupportBarDistribution
+
+        law = FullSupportBarDistribution(torch.tensor([-2., 0., 2., 4.]))
+        targets = torch.tensor([-3., .5, 1., 5.], dtype=torch.float64)
+        for dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+            with self.subTest(dtype=dtype):
+                logits = torch.tensor([[0., 1., 2.]] * 4, dtype=dtype, requires_grad=True)
+                before = law.losses_per_bucket.clone()
+                pdf = law.pdf(logits, targets)
+                torch.testing.assert_close(law.losses_per_bucket, before)
+                loss = law(logits, targets)
+                torch.testing.assert_close(pdf, (-loss).exp())
+                increments = torch.stack([loss[0], loss[1:3].sum(), loss[3]]).float() / 4
+                torch.testing.assert_close(law.losses_per_bucket, before + increments)
+                loss.mean().backward()
+                self.assertTrue(logits.grad.isfinite().all())
+        before = law.losses_per_bucket.clone()
+        self.assertTrue(law(logits, torch.full_like(targets, torch.nan)).eq(0).all())
+        torch.testing.assert_close(law.losses_per_bucket, before)
+
     def test_tabpfn_zero_features_and_nondefault_device(self):
         from TALENT.model.lib.tabpfn_v2.tabpfn.model.encoders import VariableNumFeaturesEncoderStep
         from TALENT.model.lib.tabpfn_v2.tabpfn.model.memory import MemoryUsageEstimator
@@ -41,6 +91,72 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(free, 48)
         props.assert_called_once_with(device)
         allocated.assert_called_once_with(device)
+
+    def test_limix_retrieval_order_preserves_preprocessing_seeds(self):
+        from TALENT.model.lib.limix.inference.predictor import LimiXPredictor, InferenceAttentionMap, SubSampleData
+
+        predictor = LimiXPredictor.__new__(LimiXPredictor)
+        predictor.preprocess_num = 4
+        predictor.seeds = list(range(8))
+        retrieval = [Mock(spec=InferenceAttentionMap), SubSampleData()]
+        transforms = [object() for _ in range(4)]
+        for pipe in (transforms, retrieval + transforms, transforms + retrieval):
+            steps = list(predictor._steps_with_seeds(1, pipe))
+            self.assertEqual([seed for _, seed in steps if seed is not None], [4, 5, 6, 7])
+
+    def test_limix_feature_retrieval_maps_groups_to_real_columns(self):
+        from TALENT.model.lib.limix.inference.preprocess import SubSampleData
+
+        for n in (1, 2):
+            # Two training rows and five columns. The third group is padded,
+            # and the highest-scoring token is the target, not an input.
+            x = torch.arange(10.).reshape(2, 5)
+            scores = torch.zeros(n, 4, 4)
+            scores[:, -1] = torch.tensor([.1, .2, .3, .4])
+            for budget, expected in ((1, [4]), (3, [2, 3, 4]), (10, [0, 1, 2, 3, 4])):
+                step = SubSampleData("feature", features_per_group=2)
+                step.fit(x, feature_attention_score=scores, subsample_ratio=budget)
+                actual = step.transform(x[:n])
+                np.testing.assert_array_equal(actual, torch.cat([x, x[:n]])[:, expected].numpy())
+            step.fit(x[:, :1], feature_attention_score=scores[:, -2:, -2:], subsample_ratio=.5)
+            self.assertEqual(step.transform(x[:n, :1]).shape, (2 + n, 1))
+            with self.assertRaisesRegex(ValueError, "column groups"):
+                step.fit(x, feature_attention_score=scores[:, :2, :2])
+
+    def test_limix_mixed_retrieval_keeps_query_and_feature_axes(self):
+        from TALENT.model.lib.limix.inference import inference_method as im
+        from TALENT.model.lib.limix.inference.preprocess import SubSampleData
+
+        x = torch.arange(8.).reshape(-1, 1)
+        y = torch.arange(8.) % 2
+        for n in (1, 2):
+            feature = torch.arange(n * 4.).reshape(n, 2, 2)
+            sample = torch.arange(2 * n * 8.).reshape(2, n, 8)
+            step = SubSampleData("sample", "mixed")
+            step.fit(x, y, feature, sample, subsample_ratio=.5)
+            expected = torch.einsum("qf,fqt->qt", feature[:, -1], sample) / 2
+            torch.testing.assert_close(step.attention_score, expected)
+
+        def forward(x, y, eval_pos, task_type):
+            self.assertEqual(x.shape, (1, eval_pos + 1, 1))
+            self.assertEqual(y.shape, (1, eval_pos))
+            return torch.ones(1, 1, 2 if task_type == "cls" else 1)
+
+        model = Mock(device="cpu", side_effect=forward)
+        model.cuda.return_value = model
+        for world_size in (1, 2):
+            def gather(slots, value):
+                slots[:] = [value] * world_size
+
+            with patch.object(im, "setup", return_value=(0, world_size)), patch.object(im, "DDP", return_value=model), \
+                    patch.object(im.dist, "all_gather_object", side_effect=gather):
+                for mode in ("AM", "DDP"):
+                    runner = im.InferenceResultWithRetrieval(model, mode)
+                    for task, width in (("cls", 2), ("reg", 1)):
+                        out = runner.inference(x, y, x[:1], attention_score=expected[:1],
+                                               retrieval_len=4, task_type=task)
+                        self.assertEqual(out.shape, (1, width))
+                        self.assertTrue(torch.isfinite(out).all())
 
     def test_limix_never_supplies_query_targets_and_keeps_caller_labels(self):
         from TALENT.model.lib.limix.model.transformer import FeaturesTransformer
