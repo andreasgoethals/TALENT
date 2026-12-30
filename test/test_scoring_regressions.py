@@ -10,6 +10,41 @@ import pandas as pd
 
 
 class EvaluationTests(unittest.TestCase):
+    def test_brier_checks_indices_and_probabilities_before_scoring(self):
+        from TALENT.model.lib.calibration import brier_score
+
+        for label in (-1, 0.9, 3, np.nan, np.inf, 1j):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                brier_score([label], [[0., 0., 1.]])
+        for bad in ([], [[np.nan, np.nan]], [[0., 0.]], [[-1., 2.]], [.2, .3]):
+            with self.subTest(probabilities=bad), self.assertRaises(ValueError):
+                brier_score([0], bad)
+        for labels in ([0, 1], [False, True], [[0.], [1.]]):
+            self.assertAlmostEqual(brier_score(labels, [.2, .8]), .04)
+        self.assertAlmostEqual(brier_score([2.], [[.1, .2, .7]]), .14)
+
+    def test_ece_checks_class_indices_before_casting(self):
+        from TALENT.model.lib.calibration import expected_calibration_error as ece
+
+        for label in (0.9, -1, 2, np.nan, np.inf, 1j):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                ece([label], [[1., 0.]])
+        for labels in ([0, 1], [False, True], [[0.], [1.]]):
+            self.assertAlmostEqual(ece(labels, [.2, .8]), .2)
+
+    @unittest.skipUnless(importlib.util.find_spec("matplotlib"), "example plots require matplotlib")
+    def test_elo_script_uses_loss_direction_for_merged_results(self):
+        from visualization import elo
+
+        scores = pd.DataFrame({"a": [1], "b": [0.5]}, index=["dataset"])
+        with patch("pandas.read_excel", return_value=scores), patch.object(elo, "plot_elo_scores") as plot:
+            elo.plot_benchmark_ratings()
+        ratings = {call.kwargs["path"]: call.args[0] for call in plot.call_args_list}
+        self.assertEqual(ratings["elo_all.pdf"], {"a": 1484., "b": 1516.})
+        self.assertEqual(ratings["elo_reg.pdf"], ratings["elo_all.pdf"])
+        self.assertEqual(ratings["elo_bin.pdf"], {"a": 1516., "b": 1484.})
+        self.assertEqual(ratings["elo_multi.pdf"], ratings["elo_bin.pdf"])
+
     def test_numeric_strings_are_standardised_from_training_rows(self):
         from TALENT.model.lib.data import data_label_process
 
