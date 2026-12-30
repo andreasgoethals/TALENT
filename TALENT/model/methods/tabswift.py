@@ -27,6 +27,9 @@ class TabSwiftMethod(SklearnFoundationMethod):
             raise ImportError("TabSwift requires psutil. Install it with pip install psutil.") from exc
 
         general = self.args.config.get("general", {}) or {}
+        reduction = general.get("feature_reduction", "balanced")
+        if reduction not in ("balanced", "pca"):
+            raise ValueError("TabSwift general.feature_reduction must be 'balanced' or 'pca'.")
         self.resolved_checkpoint_repo = self.resolved_checkpoint_revision = None
         if general.get("model_path") is not None:
             checkpoint = Path(general["model_path"]).expanduser()
@@ -44,6 +47,7 @@ class TabSwiftMethod(SklearnFoundationMethod):
         estimator = TabSwiftRegressor if self.is_regression else TabSwiftClassifier
         self.model = estimator(
             device=self.args.device,
+            feature_reduction=reduction,
             random_state=self.args.seed,
             model_path=str(checkpoint),
             n_estimators=resolve_n_estimators(self.args, 16),  # number of ensemble members
@@ -59,6 +63,12 @@ class TabSwiftMethod(SklearnFoundationMethod):
             allow_auto_download=False,        # the checkpoint is resolved above
             verbose=False,                    # print progress messages
         )
+
+    def _fit_model(self, X, y):
+        super()._fit_model(X, y)
+        # Small feature sets may yield fewer distinct views than requested.
+        offsets = self.model.ensemble_generator_.class_shift_offsets_
+        self.fitted_n_estimators = sum(len(group) for group in offsets.values())
 
     def _predict_raw(self, X):
         predictions = super()._predict_raw(X)

@@ -442,6 +442,7 @@ def run(
     config : dict, optional
         Method-specific config. If None, the packaged default is used.
         During tuning, sampled parameters override the corresponding entries.
+        The packaged LogReg search controls both C and penalty.
         When replaying a config, an explicit n_bins overrides the saved value.
     args : SimpleNamespace, optional
         Arguments built for this method. Its fields are used as defaults; explicit
@@ -798,6 +799,10 @@ def run(
             "backend_distribution": spec.backend_distribution,
             "backend_version": spec.backend_version(),
             "checkpoint": getattr(method, "resolved_checkpoint", None),
+            **({"fitted_n_estimators": count}
+               if (count := getattr(method, "fitted_n_estimators", None)) is not None else {}),
+            **({"checkpoint_members": members}
+               if (members := getattr(method, "resolved_checkpoint_members", None)) else {}),
             **{key: value for key in ("model_version", "checkpoint_repo", "checkpoint_revision")
                if isinstance(value := getattr(method, "resolved_" + key, None), str)},
         },

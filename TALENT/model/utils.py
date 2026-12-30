@@ -1,6 +1,7 @@
 from copy import deepcopy
 from math import isfinite
 from numbers import Integral, Real
+from pathlib import Path
 import os
 import shutil
 import time
@@ -668,6 +669,26 @@ def validate_hpo_budget(args):
     return timeout
 
 
+def _prepare_tuning_config(config, space):
+    """Prepare a private copy before hashing, sampling or recording trials."""
+    supplied = deepcopy(config)
+    model = supplied.get("model", {})
+    c_space = space.get("model", {}).get("C")
+    if c_space and c_space[0] == "$logreg_C":
+        # This sampler controls both C and penalty, including the implicit L2 trials.
+        model.pop("penalty", None)
+
+    weights = model.get("class_weight")
+    if isinstance(weights, dict):
+        # np.unique and compute_class_weight produce NumPy scalars. JSON
+        # requires native keys even when a custom value encoder is provided.
+        def native(value):
+            return value.item() if isinstance(value, np.generic) else value
+
+        model["class_weight"] = {native(k): native(v) for k, v in weights.items()}
+    return supplied
+
+
 def _apply_fixed_options(candidate, supplied, space):
     """Keep caller options outside the search, including typed keys lost in JSON."""
     for key, value in supplied.items():
@@ -745,7 +766,28 @@ def tune_hyper_parameters(args, opt_space, train_val_data, info, *, score_candid
 
     # Adapters can replace args.config while fitting a trial. Keep the original
     # options separate and never mix them with the default search cache.
-    supplied = deepcopy(args.config) if getattr(args, "_config_supplied", False) else {}
+    supplied = {}
+    if getattr(args, "_config_supplied", False):
+        supplied = _prepare_tuning_config(args.config, search_space)
+    if args.model_type == "iltm" and supplied:
+        from TALENT.model.methods.iltm import iLTMMethod
+
+        fixed_model = supplied.setdefault("model", {})
+        general = supplied.get("general") or {}
+        if "n_estimators" in general:
+            # Match resolve_n_estimators and never sample an overridden value.
+            search_space["model"].pop("n_ensemble", None)
+            fixed_model["n_ensemble"] = general["n_estimators"]
+        local = iLTMMethod.local_checkpoint(general, fixed_model)
+        recipe = iLTMMethod.explicit_mix(fixed_model)
+        if local is not None or recipe is not None:
+            for key in ("checkpoint", "checkpoint_mix"):
+                fixed_model.pop(key, None)
+                search_space["model"].pop(key, None)
+            if local is not None:
+                supplied["general"] = {**general, "model_path": local}
+            else:
+                fixed_model["checkpoint_mix"] = recipe
     if supplied and tuned_config_path is not None:
         from joblib import hash as hash_config
         key = hash_config((supplied, search_space))
@@ -753,7 +795,17 @@ def tune_hyper_parameters(args, opt_space, train_val_data, info, *, score_candid
 
     def sample_config(trial):
         config = {}
-        merge_sampled_parameters(config, sample_parameters(trial, search_space, supplied))
+        trial_space = search_space
+        if args.model_type == "iltm" and "checkpoint_mix" in search_space["model"]:
+            # A mixed recipe selects all its own checkpoints. Keep the full
+            # search space for merging fixed options and for cache identity.
+            model_space = search_space["model"].copy()
+            mix = sample_parameters(trial, {"checkpoint_mix": model_space.pop("checkpoint_mix")}, supplied)
+            if mix["checkpoint_mix"] is not None:
+                model_space.pop("checkpoint", None)
+            config["model"] = mix
+            trial_space = {**search_space, "model": model_space}
+        merge_sampled_parameters(config, sample_parameters(trial, trial_space, supplied))
         config[encoding_section].setdefault("n_bins", getattr(args, "n_bins", 2))
         requested = getattr(args, 'device', None)
         if requested is None and getattr(args, 'gpu', None) in ('cpu', ''):
@@ -929,8 +981,10 @@ def tune_hyper_parameters(args, opt_space, train_val_data, info, *, score_candid
         print('Best Hyper-Parameters')
         args.config = study.best_trial.user_attrs["config"]
         print(args.config)
-        with open(tuned_config_path, 'w') as fp:
-            json.dump(args.config, fp, sort_keys=True, indent=4)
+        from TALENT.benchmark.checkpoint import atomic_file
+        payload = json.dumps(args.config, sort_keys=True, indent=4)
+        with atomic_file(Path(tuned_config_path)) as fp:
+            fp.write(payload.encode("utf-8"))
     _apply_fixed_options(args.config, supplied, search_space)
     return args
 
