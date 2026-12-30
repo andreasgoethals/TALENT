@@ -32,6 +32,31 @@ class DistributionTests(unittest.TestCase):
                 self.assertEqual(out.shape, x.shape)
                 self.assertTrue(np.isfinite(out).all())
 
+    def test_tabpfn_regression_fits_target_transforms_per_subsample(self):
+        from sklearn.preprocessing import StandardScaler
+        from TALENT.model.lib.tabpfn_v2.tabpfn.preprocessing import (
+            EnsembleConfig, PreprocessorConfig, fit_preprocessing,
+        )
+
+        rng = np.random.default_rng(42)
+        x, y = rng.normal(size=(128, 4)), rng.lognormal(size=128)
+        prototype = StandardScaler()
+        configs = EnsembleConfig.generate_for_regression(
+            n=4, subsample_size=64, max_index=len(y), add_fingerprint_feature=False,
+            polynomial_features="no", feature_shift_decoder="shuffle",
+            preprocessor_configs=[PreprocessorConfig("none")],
+            target_transforms=[prototype], random_state=123,
+        )
+        # Check inverse transforms only after all members have been fitted.
+        fitted = list(fit_preprocessing(
+            configs, x, y, random_state=123, cat_ix=[], n_workers=1, parallel_mode="block",
+        ))
+        self.assertEqual(len(fitted), 4)
+        for cfg, _, _, transformed, _ in fitted:
+            restored = cfg.target_transform.inverse_transform(transformed[:, None]).ravel()
+            np.testing.assert_allclose(restored, y[cfg.subsample_ix])
+        self.assertFalse(hasattr(prototype, "mean_"))
+
     def test_tabptm_excludes_only_the_sampled_training_row(self):
         from TALENT.model.lib.tabptm.utils_tabptm import prepare_meta_feature_regression, TabPTMData
         from TALENT.model.methods.tabptm import TabPTMMethod
@@ -70,6 +95,22 @@ class DistributionTests(unittest.TestCase):
             torch.testing.assert_close(d[0], torch.tensor([0., 1., 1., 1.]))
             torch.testing.assert_close(d[1, :3], torch.tensor([1., 1/3, 3.]))
             self.assertGreater(d[1, 3], d[1, 2])
+
+    def test_tabptm_ranks_opposite_centres_after_finite_distances_across_classes(self):
+        from TALENT.model.methods.tabptm import TabPTMMethod
+
+        method = object.__new__(TabPTMMethod)
+        method.distance, method.numK = "bra", 32
+        method.mi = torch.ones(1, dtype=torch.double)
+        method.centers = [torch.full((n, 1), v, dtype=torch.double)
+                          for n, v in [(11, -1.), (12, -.5), (10, 1.7)]]
+        rows = torch.tensor([[1.], [.5]], dtype=torch.double)
+        features = method.get_meta_feature_allclass(rows)
+        self.assertTrue(features.isfinite().all())
+        # The two free slots go to finite neighbours, subject to class capacity.
+        counts = (features[:, :, 0, 32:] > 0).sum(-1)
+        self.assertEqual(counts.tolist(), [[10, 12, 10], [11, 11, 10]])
+        self.assertTrue((features[:, 0, 0, 31] > 3).all())
 
     def test_tabpfn_descending_tails_and_ties(self):
         from TALENT.model.lib.tabpfn_v2.tabpfn.utils import (
